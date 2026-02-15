@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""
+Local Dev Environment Checker
+Validates that all expected development services and resources are healthy.
+"""
+
+import json
+import subprocess
+import sys
+import urllib.request
+import urllib.error
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Tuple, Any
+import os
+
+class Colors:
+    GREEN = '\033[32m'
+    RED = '\033[31m'
+    YELLOW = '\033[33m'
+    BLUE = '\033[34m'
+    GRAY = '\033[90m'
+    BOLD = '\033[1m'
+    RESET = '\033[0m'
+
+class DevEnvChecker:
+    def __init__(self):
+        self.checks = []
+        self.results = {}
+        
+    def run_command(self, cmd: List[str], timeout: int = 10) -> Tuple[bool, str]:
+        """Run a command and return success status and output."""
+        try:
+            result = subprocess.run(
+                cmd, 
+                capture_output=True, 
+                text=True, 
+                timeout=timeout,
+                check=False
+            )
+            return result.returncode == 0, result.stdout.strip()
+        except subprocess.TimeoutExpired:
+            return False, f"Command timed out after {timeout}s"
+        except Exception as e:
+            return False, str(e)
+    
+    def http_check(self, url: str, timeout: int = 5) -> Tuple[bool, str]:
+        """Check HTTP endpoint availability."""
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as response:
+                if response.status == 200:
+                    return True, f"HTTP {response.status}"
+                else:
+                    return False, f"HTTP {response.status}"
+        except urllib.error.URLError as e:
+            return False, str(e)
+        except Exception as e:
+            return False, str(e)
+    
+    def check_kubernetes(self) -> Dict[str, Any]:
+        """Check Kubernetes cluster health."""
+        result = {
+            'name': 'Kubernetes Cluster',
+            'status': 'unknown',
+            'details': [],
+            'errors': []
+        }
+        
+        # Check kubectl access
+        success, output = self.run_command(['kubectl', 'cluster-info'])
+        if not success:
+            result['status'] = 'error'
+            result['errors'].append(f"kubectl cluster-info failed: {output}")
+            return result
+        
+        # Check node status
+        success, output = self.run_command(['kubectl', 'get', 'nodes', '-o', 'json'])
+        if success:
+            try:
+                nodes_data = json.loads(output)
+                nodes = nodes_data.get('items', [])
+                ready_nodes = []
+                not_ready_nodes = []
+                
+                for node in nodes:
+                    node_name = node['metadata']['name']
+                    conditions = node['status']['conditions']
+                    ready = any(c['type'] == 'Ready' and c['status'] == 'True' for c in conditions)
+                    
+                    if ready:
+                        ready_nodes.append(node_name)
+                    else:
+                        not_ready_nodes.append(node_name)
+                
+                result['details'].append(f"Ready nodes: {len(ready_nodes)}")
+                result['details'].append(f"Not ready nodes: {len(not_ready_nodes)}")
+                
+                if not_ready_nodes:
+                    result['status'] = 'warning'
+                    result['errors'].append(f"Not ready nodes: {', '.join(not_ready_nodes)}")
+                else:
+                    result['status'] = 'ok'
+                    
+            except json.JSONDecodeError:
+                result['status'] = 'error'
+                result['errors'].append("Failed to parse kubectl nodes output")
+        else:
+            result['status'] = 'error'
+            result['errors'].append(f"kubectl get nodes failed: {output}")
+        
+        # Check for problematic pods
+        success, output = self.run_command([
+            'kubectl', 'get', 'pods', '--all-namespaces', 
+            '--field-selector=status.phase!=Running,status.phase!=Succeeded',
+            '-o', 'json'
+        ])
+        if success:
+            try:
+                pods_data = json.loads(output)
+                problem_pods = pods_data.get('items', [])
+                if problem_pods:
+                    result['details'].append(f"Problem pods: {len(problem_pods)}")
+                    for pod in problem_pods[:5]:  # Show first 5
+                        name = pod['metadata']['name']
+                        namespace = pod['metadata']['namespace']
+                        phase = pod['status']['phase']
+                        result['details'].append(f"  {namespace}/{name}: {phase}")
+                else:
+                    result['details'].append("All pods healthy")
+            except json.JSONDecodeError:
+                pass
+        
+        return result
+    
+    def check_elasticsearch(self) -> Dict[str, Any]:
+        """Check Elasticsearch cluster health."""
+        result = {
+            'name': 'Elasticsearch Cluster',
+            'status': 'unknown',
+            'details': [],
+            'errors': []
+        }
+        
+        # Try multiple common ES endpoints
+        es_urls = [
+            'http://localhost:9200',
+            'http://es01.lab.thewortmans.org:9200'
+        ]
+        
+        cluster_health = None
+        for url in es_urls:
+            success, response = self.http_check(f"{url}/_cluster/health")
+            if success:
+                try:
+                    health_url = f"{url}/_cluster/health"
+                    with urllib.request.urlopen(health_url, timeout=5) as resp:
+                        cluster_health = json.loads(resp.read())
+                    break
+                except:
+                    continue
+        
+        if not cluster_health:
+            result['status'] = 'error'
+            result['errors'].append("Cannot reach Elasticsearch cluster")
+            return result
+        
+        status = cluster_health.get('status', 'unknown')
+        result['details'].append(f"Cluster status: {status}")
+        result['details'].append(f"Active nodes: {cluster_health.get('number_of_nodes', 'unknown')}")
+        result['details'].append(f"Active shards: {cluster_health.get('active_shards', 'unknown')}")
+        
+        unassigned = cluster_health.get('unassigned_shards', 0)
+        if unassigned > 0:
+            result['details'].append(f"Unassigned shards: {unassigned}")
+        
+        if status == 'green':
+            result['status'] = 'ok'
+        elif status == 'yellow':
+            result['status'] = 'warning'
+        else:
+            result['status'] = 'error'
+            result['errors'].append(f"Cluster status is {status}")
+        
+        return result
+    
+    def check_openclaw_gateway(self) -> Dict[str, Any]:
+        """Check OpenClaw gateway status."""
+        result = {
+            'name': 'OpenClaw Gateway',
+            'status': 'unknown',
+            'details': [],
+            'errors': []
+        }
+        
+        # Check if openclaw process is running
+        success, output = self.run_command(['pgrep', '-f', 'openclaw'])
+        if success:
+            pids = output.strip().split('\n') if output.strip() else []
+            result['details'].append(f"Running processes: {len(pids)}")
+        else:
+            result['status'] = 'error'
+            result['errors'].append("OpenClaw process not found")
+            return result
+        
+        # Check HTTP endpoint
+        gateway_urls = [
+            'http://localhost:18789/api/v1/status',
+            'http://friday:18789/api/v1/status'
+        ]
+        
+        for url in gateway_urls:
+            success, response = self.http_check(url)
+            if success:
+                result['status'] = 'ok'
+                result['details'].append(f"HTTP endpoint: {url.split('/api')[0]}")
+                break
+        else:
+            result['status'] = 'warning'
+            result['errors'].append("Gateway HTTP endpoint not responding")
+        
+        return result
+    
+    def check_home_assistant(self) -> Dict[str, Any]:
+        """Check Home Assistant connectivity."""
+        result = {
+            'name': 'Home Assistant',
+            'status': 'unknown',
+            'details': [],
+            'errors': []
+        }
+        
+        ha_urls = [
+            'http://homeassistant.local:8123',
+            'https://bxbebqgpsk8pen6w78bbp90jcmmxmigz.ui.nabu.casa'
+        ]
+        
+        for url in ha_urls:
+            success, response = self.http_check(url)
+            if success:
+                result['status'] = 'ok'
+                result['details'].append(f"Accessible via: {url}")
+                break
+        else:
+            result['status'] = 'error'
+            result['errors'].append("Home Assistant not accessible")
+        
+        return result
+    
+    def check_vault(self) -> Dict[str, Any]:
+        """Check HashiCorp Vault status."""
+        result = {
+            'name': 'HashiCorp Vault',
+            'status': 'unknown',
+            'details': [],
+            'errors': []
+        }
+        
+        # Check vault command availability
+        success, output = self.run_command(['which', 'vault'])
+        if not success:
+            result['status'] = 'error'
+            result['errors'].append("Vault CLI not found")
+            return result
+        
+        # Check vault status
+        env = os.environ.copy()
+        env['VAULT_SKIP_VERIFY'] = '1'
+        
+        try:
+            vault_result = subprocess.run(
+                ['vault', 'status', '-format=json'],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=env
+            )
+            
+            if vault_result.returncode in [0, 2]:  # 0=unsealed, 2=sealed
+                vault_data = json.loads(vault_result.stdout)
+                sealed = vault_data.get('sealed', True)
+                
+                if sealed:
+                    result['status'] = 'warning'
+                    result['details'].append("Status: Sealed")
+                    result['errors'].append("Vault is sealed")
+                else:
+                    result['status'] = 'ok'
+                    result['details'].append("Status: Unsealed")
+                    result['details'].append(f"Version: {vault_data.get('version', 'unknown')}")
+            else:
+                result['status'] = 'error'
+                result['errors'].append(f"Vault status check failed: {vault_result.stderr}")
+                
+        except Exception as e:
+            result['status'] = 'error'
+            result['errors'].append(f"Vault check failed: {e}")
+        
+        return result
+    
+    def check_git_repos(self) -> Dict[str, Any]:
+        """Check git repositories status."""
+        result = {
+            'name': 'Git Repositories',
+            'status': 'ok',
+            'details': [],
+            'errors': []
+        }
+        
+        git_base = Path.home() / 'git'
+        if not git_base.exists():
+            result['status'] = 'warning'
+            result['errors'].append(f"Git directory {git_base} not found")
+            return result
+        
+        repos_found = 0
+        dirty_repos = []
+        behind_repos = []
+        
+        for repo_path in git_base.iterdir():
+            if repo_path.is_dir() and (repo_path / '.git').exists():
+                repos_found += 1
+                repo_name = repo_path.name
+                
+                # Check for uncommitted changes
+                success, output = self.run_command(['git', 'status', '--porcelain'], timeout=5)
+                if success and output.strip():
+                    dirty_repos.append(repo_name)
+                
+                # Check if behind remote (basic check)
+                success, output = self.run_command(['git', 'status', '--porcelain=v1', '--branch'], timeout=5)
+                if success and 'behind' in output:
+                    behind_repos.append(repo_name)
+        
+        result['details'].append(f"Repositories found: {repos_found}")
+        
+        if dirty_repos:
+            result['details'].append(f"Dirty repos: {len(dirty_repos)}")
+            result['details'].extend([f"  {repo}" for repo in dirty_repos[:5]])
+            if len(dirty_repos) > 5:
+                result['details'].append(f"  ...and {len(dirty_repos) - 5} more")
+        
+        if behind_repos:
+            result['details'].append(f"Behind remote: {len(behind_repos)}")
+            result['details'].extend([f"  {repo}" for repo in behind_repos[:3]])
+        
+        if dirty_repos or behind_repos:
+            result['status'] = 'warning'
+        
+        return result
+    
+    def check_system_resources(self) -> Dict[str, Any]:
+        """Check system resources (disk, memory, load)."""
+        result = {
+            'name': 'System Resources',
+            'status': 'ok',
+            'details': [],
+            'errors': []
+        }
+        
+        # Disk usage
+        success, output = self.run_command(['df', '-h', '/'])
+        if success:
+            lines = output.strip().split('\n')
+            if len(lines) >= 2:
+                parts = lines[1].split()
+                if len(parts) >= 5:
+                    used_pct = parts[4].replace('%', '')
+                    try:
+                        used_pct_int = int(used_pct)
+                        result['details'].append(f"Disk usage: {used_pct}%")
+                        if used_pct_int > 90:
+                            result['status'] = 'error'
+                            result['errors'].append(f"Disk usage critical: {used_pct}%")
+                        elif used_pct_int > 80:
+                            result['status'] = 'warning'
+                    except ValueError:
+                        pass
+        
+        # Memory usage
+        try:
+            with open('/proc/meminfo', 'r') as f:
+                meminfo = f.read()
+            
+            mem_total = None
+            mem_available = None
+            
+            for line in meminfo.split('\n'):
+                if line.startswith('MemTotal:'):
+                    mem_total = int(line.split()[1]) * 1024  # Convert kB to bytes
+                elif line.startswith('MemAvailable:'):
+                    mem_available = int(line.split()[1]) * 1024
+            
+            if mem_total and mem_available:
+                mem_used_pct = ((mem_total - mem_available) / mem_total) * 100
+                result['details'].append(f"Memory usage: {mem_used_pct:.1f}%")
+                
+                if mem_used_pct > 95:
+                    result['status'] = 'error' if result['status'] != 'error' else result['status']
+                    result['errors'].append(f"Memory usage critical: {mem_used_pct:.1f}%")
+                elif mem_used_pct > 85:
+                    result['status'] = 'warning' if result['status'] == 'ok' else result['status']
+        
+        except Exception:
+            pass
+        
+        # Load average
+        try:
+            with open('/proc/loadavg', 'r') as f:
+                loadavg = f.read().strip()
+            
+            load_1min = float(loadavg.split()[0])
+            result['details'].append(f"Load average (1m): {load_1min:.2f}")
+            
+            # Get CPU count for context
+            success, output = self.run_command(['nproc'])
+            if success:
+                cpu_count = int(output.strip())
+                result['details'].append(f"CPU cores: {cpu_count}")
+                
+                if load_1min > cpu_count * 2:
+                    result['status'] = 'error' if result['status'] != 'error' else result['status']
+                    result['errors'].append(f"High load: {load_1min:.2f} (>{cpu_count * 2})")
+                elif load_1min > cpu_count * 1.5:
+                    result['status'] = 'warning' if result['status'] == 'ok' else result['status']
+        
+        except Exception:
+            pass
+        
+        return result
+    
+    def run_all_checks(self) -> Dict[str, Any]:
+        """Run all environment checks."""
+        checks = [
+            self.check_kubernetes,
+            self.check_elasticsearch,
+            self.check_openclaw_gateway,
+            self.check_home_assistant,
+            self.check_vault,
+            self.check_git_repos,
+            self.check_system_resources
+        ]
+        
+        results = {}
+        overall_status = 'ok'
+        
+        for check_func in checks:
+            try:
+                result = check_func()
+                results[result['name']] = result
+                
+                if result['status'] == 'error':
+                    overall_status = 'error'
+                elif result['status'] == 'warning' and overall_status != 'error':
+                    overall_status = 'warning'
+                    
+            except Exception as e:
+                results[check_func.__name__] = {
+                    'name': check_func.__name__,
+                    'status': 'error',
+                    'details': [],
+                    'errors': [f"Check failed: {e}"]
+                }
+                overall_status = 'error'
+        
+        return {
+            'overall_status': overall_status,
+            'timestamp': datetime.now().isoformat(),
+            'checks': results
+        }
+    
+    def format_results(self, results: Dict[str, Any], format_type: str = 'terminal') -> str:
+        """Format results for display."""
+        if format_type == 'json':
+            return json.dumps(results, indent=2)
+        
+        lines = []
+        overall = results['overall_status']
+        timestamp = results['timestamp']
+        
+        # Header
+        status_color = Colors.GREEN if overall == 'ok' else Colors.YELLOW if overall == 'warning' else Colors.RED
+        lines.append(f"{Colors.BOLD}Dev Environment Check{Colors.RESET}")
+        lines.append(f"Status: {status_color}{overall.upper()}{Colors.RESET}")
+        lines.append(f"Time: {Colors.GRAY}{timestamp}{Colors.RESET}")
+        lines.append("")
+        
+        # Individual checks
+        for check_name, check_result in results['checks'].items():
+            status = check_result['status']
+            status_symbol = "✓" if status == 'ok' else "⚠" if status == 'warning' else "✗"
+            status_color = Colors.GREEN if status == 'ok' else Colors.YELLOW if status == 'warning' else Colors.RED
+            
+            lines.append(f"{status_color}{status_symbol} {check_name}{Colors.RESET}")
+            
+            for detail in check_result['details']:
+                lines.append(f"  {Colors.GRAY}{detail}{Colors.RESET}")
+            
+            for error in check_result['errors']:
+                lines.append(f"  {Colors.RED}• {error}{Colors.RESET}")
+            
+            lines.append("")
+        
+        return '\n'.join(lines)
+
+def main():
+    import argparse
+    
+    parser = argparse.ArgumentParser(description="Check local development environment health")
+    parser.add_argument('--json', '-j', action='store_true', help="Output results as JSON")
+    parser.add_argument('--quiet', '-q', action='store_true', help="Only show problems")
+    
+    args = parser.parse_args()
+    
+    checker = DevEnvChecker()
+    results = checker.run_all_checks()
+    
+    if args.json:
+        print(checker.format_results(results, 'json'))
+    else:
+        formatted = checker.format_results(results, 'terminal')
+        
+        if args.quiet:
+            # Only show problems
+            lines = formatted.split('\n')
+            filtered_lines = []
+            in_problem_section = False
+            
+            for line in lines:
+                if '✗' in line or '⚠' in line:
+                    in_problem_section = True
+                elif line.startswith('✓'):
+                    in_problem_section = False
+                elif line.strip() == '' and not in_problem_section:
+                    continue
+                
+                if in_problem_section or line.startswith(('Dev Environment', 'Status:', 'Time:')):
+                    filtered_lines.append(line)
+            
+            print('\n'.join(filtered_lines))
+        else:
+            print(formatted)
+    
+    # Exit code based on overall status
+    overall = results['overall_status']
+    if overall == 'error':
+        sys.exit(2)
+    elif overall == 'warning':
+        sys.exit(1)
+    else:
+        sys.exit(0)
+
+if __name__ == '__main__':
+    main()
